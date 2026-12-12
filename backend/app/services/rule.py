@@ -19,6 +19,15 @@ class RuleService(BaseModuleService):
     ACTION_RULES = {"发布规则": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
     NEGATIVE_ACTIONS = ["撤回记录"]
 
+    def resolve_dataset_rows(self, dataset_ref: str) -> list[dict[str, Any]]:
+        """解析数据集编号/ID 对应的实际数据行（与执行口径保持一致）。"""
+        return [
+            row for row in store.rows("dataset")
+            if str(row.get("数据集编号", "")) == dataset_ref
+            or str(row.get("登记编号", "")) == dataset_ref
+            or str(row.get("id")) == dataset_ref
+        ]
+
     def execute_rule_batch(self, rule_ids: list[int], dataset_ref: str) -> list[dict[str, Any]]:
         """对指定数据集执行一组规则，返回每行检验结果。"""
         results = []
@@ -27,10 +36,7 @@ class RuleService(BaseModuleService):
             for rid in rule_ids
         ]
         rules = [r for r in rules if r is not None]
-        dataset_rows = [
-            row for row in store.rows("dataset")
-            if str(row.get("数据集编号", "")) == dataset_ref or str(row.get("id")) == dataset_ref
-        ]
+        dataset_rows = self.resolve_dataset_rows(dataset_ref)
         for idx, row in enumerate(dataset_rows, start=1):
             row_issues = []
             for rule in rules:
@@ -47,6 +53,12 @@ class RuleService(BaseModuleService):
                     })
             results.append({
                 "row_index": idx,
+                "row_id": row.get("id"),
+                "row_ref": str(
+                    row.get("数据集编号")
+                    or row.get("登记编号")
+                    or row.get("id")
+                ),
                 "passed": len(row_issues) == 0,
                 "issues": row_issues,
             })

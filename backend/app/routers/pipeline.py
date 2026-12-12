@@ -53,8 +53,12 @@ def run_task(
     # 确认任务
     task_svc.run_action(task_id, "提交任务")
 
+    # 解析本轮实际数据行（采样）总数；「已处理行」始终是行数，不是阶段序号。
+    dataset_rows = rule_svc.resolve_dataset_rows(dataset_ref)
+    total_rows = len(dataset_rows)
+
     # 阶段 1
-    progress_svc.update_pipeline_progress(task_ref, "task_submitted", 1, 5)
+    progress_svc.update_pipeline_progress(task_ref, "task_submitted", 0, total_rows)
 
     # 2. claim：分配执行租约
     lease = claim_svc.acquire_lease(task_ref, node)
@@ -62,7 +66,7 @@ def run_task(
         return ActionResult(ok=False, message=f"租约分配失败: {lease.get('message')}")
 
     # 阶段 2
-    progress_svc.update_pipeline_progress(task_ref, "claim_acquired", 2, 5)
+    progress_svc.update_pipeline_progress(task_ref, "claim_acquired", 0, total_rows)
 
     # 3. ruleset：获取规则集编排
     rs_info = ruleset_svc.get_ruleset_pipeline(ruleset_id)
@@ -72,18 +76,29 @@ def run_task(
     if not rule_ids:
         return ActionResult(ok=False, message="规则集中无有效规则")
 
-    # 3. rule：逐条执行规则
+    # 3. rule：逐条执行规则（rule_results 每个元素对应一个数据行/采样）
     rule_results = rule_svc.execute_rule_batch(rule_ids, dataset_ref)
 
-    # 阶段 3
-    progress_svc.update_pipeline_progress(task_ref, "rules_executing", 3, 5)
+    # 为每一行登记独立执行回执，进度台账据此统计真实已处理行数
+    row_receipts = progress_svc.record_rule_results(
+        task_ref, node, rule_results
+    ).get("receipts", [])
 
-    # 4. report：生成校验报告
-    report_result = report_svc.generate_pipeline_report(task_ref, rule_results)
+    # 阶段 3：已处理行 = 实际执行的行数（旧实现误传阶段号 3）
+    progress_svc.update_pipeline_progress(
+        task_ref, "rules_executing", len(rule_results), total_rows or len(rule_results)
+    )
+
+    # 4. report：生成校验报告（携带每行 → 执行回执的追溯映射）
+    report_result = report_svc.generate_pipeline_report(
+        task_ref, rule_results, row_receipts=row_receipts
+    )
     report_ref = str(report_result.get("report", {}).get("id", ""))
 
     # 阶段 4
-    progress_svc.update_pipeline_progress(task_ref, "report_generating", 4, 5)
+    progress_svc.update_pipeline_progress(
+        task_ref, "report_generating", len(rule_results), len(rule_results)
+    )
 
     # 5. anomaly：记录异常明细
     anomaly_result = anomaly_svc.record_pipeline_anomalies(report_ref, rule_results)
@@ -98,11 +113,13 @@ def run_task(
             "max_retry": retry_info.get("max_retry"),
         }
 
-    # 阶段 5
+    # 阶段 5：完成时已处理行必须等于报告的校验行数（同一份校验两个口径一致）
+    final_rows = len(rule_results)
     progress_svc.update_pipeline_progress(
         task_ref,
         "completed" if report_result.get("failed", 0) == 0 else "failed",
-        5, 5,
+        final_rows,
+        final_rows,
     )
 
     task_svc.mark_executed(task_id)
@@ -154,7 +171,7 @@ def retry_task(
             task_ref,
             f"重试 {retry_info.get('retry_count')}/{retry_info.get('max_retry')} 超限",
         )
-        progress_svc.update_pipeline_progress(task_ref, "quarantined", 5, 5)
+        progress_svc.update_stage(task_ref, "quarantined", "重试超限，已隔离")
         return ActionResult(
             ok=True,
             message=f"重试超限，已隔离",
@@ -163,8 +180,9 @@ def retry_task(
 
     # 重新分配租约
     lease = claim_svc.acquire_lease(task_ref, node)
-    progress_svc.update_pipeline_progress(
-        task_ref, "retrying", retry_info.get("retry_count", 0) + 1, 5,
+    progress_svc.update_stage(
+        task_ref, "retrying",
+        f"重试第 {retry_info.get('retry_count', 0) + 1} 次（行数口径保持不变）",
     )
     return ActionResult(
         ok=True,

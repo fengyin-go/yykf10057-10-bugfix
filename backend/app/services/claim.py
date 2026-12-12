@@ -20,8 +20,14 @@ class ClaimService(BaseModuleService):
     ACTION_RULES = {"确认租约": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
     NEGATIVE_ACTIONS = ["撤回记录"]
 
-    def acquire_lease(self, task_ref: str, node: str, ttl_seconds: int = 300) -> dict[str, Any]:
-        """为任务分配执行租约。"""
+    def acquire_lease(
+        self,
+        task_ref: str,
+        node: str,
+        ttl_seconds: int = 300,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """为任务分配执行租约。extra 可携带轮次/采样/领取令牌等扩展凭据。"""
         now = time.time()
         with store.edit(self.MODULE):
             rows = store.rows(self.MODULE)
@@ -39,6 +45,10 @@ class ClaimService(BaseModuleService):
                 "pending": False,
                 "abnormal": False,
             }
+            if extra:
+                for key, value in extra.items():
+                    if value is not None:
+                        entry[key] = value
             rows.append(entry)
             return {"ok": True, "lease": entry}
 
